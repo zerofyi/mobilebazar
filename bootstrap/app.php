@@ -35,4 +35,29 @@ return Application::configure(basePath: dirname(__DIR__))
         $exceptions->shouldRenderJsonWhen(
             fn (Request $request) => $request->is('api/*') || $request->expectsJson(),
         );
+
+        // Storefront error page (ported design): shoppers and auth
+        // screens get the designed error page in production. The ERP
+        // surfaces (/app, /store, /admin, dashboard, settings) keep
+        // their existing error behaviour.
+        $exceptions->respond(function (\Symfony\Component\HttpFoundation\Response $response, Throwable $exception, Request $request) {
+            $status = $response->getStatusCode();
+
+            $isErpSurface = $request->is('app/*')
+                || $request->is('store/*')
+                || $request->is('admin/*')
+                || $request->is('dashboard')
+                || $request->is('settings/*');
+
+            if (! app()->environment(['local', 'testing'])
+                && ! $isErpSurface
+                && ! $request->expectsJson()
+                && in_array($status, [403, 404, 419, 500, 503], true)) {
+                return \Inertia\Inertia::render('storefront/error', ['status' => $status])
+                    ->toResponse($request)
+                    ->setStatusCode($status);
+            }
+
+            return $response;
+        });
     })->create();

@@ -3,7 +3,7 @@
 use App\Http\Controllers\Auth\AuthController;
 use Illuminate\Support\Facades\Route;
 
-Route::inertia('/', 'welcome')->name('home');
+Route::get('/', [\App\Http\Controllers\Storefront\HomeController::class, 'index'])->name('home');
 Route::inertia('customer/dashboard', 'dashboard')->name('customer.dashboard')->middleware(['auth', 'verified', 'check:customer']);
 
 Route::middleware(['auth', 'verified', 'role.redirect'])->group(function () {
@@ -23,5 +23,7 @@ require __DIR__.'/web/admin.php';
 require __DIR__.'/web/store.php';
 
 require __DIR__.'/web/common.php';
+
+require __DIR__.'/web/storefront.php';
 
 require __DIR__.'/settings.php';

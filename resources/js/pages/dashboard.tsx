@@ -1,4 +1,4 @@
-import { Head } from '@inertiajs/react';
+import { Head, router } from '@inertiajs/react';
 import {
     AlertTriangle,
     Banknote,
@@ -8,6 +8,7 @@ import {
     HandCoins,
     IndianRupee,
     Landmark,
+    Lock,
     PackageX,
     ReceiptText,
     ShoppingBag,
@@ -29,6 +30,7 @@ import {
     YAxis,
 } from 'recharts';
 import StatCard from '@/components/special/stat-card';
+import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -59,8 +61,9 @@ interface DayRow {
     date?: string;
     sales: number;
     purchases: number;
-    gross_profit: number;
-    net_profit: number;
+    /** Present ONLY on the secure (password-unlocked) dashboard. */
+    gross_profit?: number;
+    net_profit?: number;
     expenses: number;
     discounts: number;
     tax_collected: number;
@@ -78,12 +81,13 @@ interface DashboardProps {
     business_date: string;
     today: DayRow;
     yesterday: DayRow;
-    growth: { sales: number | null; invoices: number | null; profit: number | null };
+    growth: { sales: number | null; invoices: number | null; profit?: number | null };
     month: {
         sales: number;
         purchases: number;
-        gross_profit: number;
-        net_profit: number;
+        /** Present ONLY on the secure (password-unlocked) dashboard. */
+        gross_profit?: number;
+        net_profit?: number;
         expenses: number;
         discounts: number;
         tax_collected: number;
@@ -102,6 +106,9 @@ interface DashboardProps {
     };
     trend: DayRow[];
     alerts: { key: 'overdue_emis' | 'unpaid_invoices' | 'low_stock'; count: number; href: string }[];
+    /** True only when the server sent profit figures (secure dashboard). */
+    show_profits?: boolean;
+    unlock_expires_at?: string | null;
 }
 
 const inr = new Intl.NumberFormat('en-IN', {
@@ -234,6 +241,8 @@ export default function Dashboard({
     month = emptyMonth,
     trend = [],
     alerts = [],
+    show_profits: showProfits = false,
+    unlock_expires_at: unlockExpiresAt = null,
 }: Partial<DashboardProps>) {
     const trendData = trend.map((d) => ({ ...d, label: shortDate(d.date) }));
     const last7 = [...trend].slice(-7).reverse();
@@ -242,8 +251,8 @@ export default function Dashboard({
             invoices: acc.invoices + d.invoices,
             sales: acc.sales + d.sales,
             purchases: acc.purchases + d.purchases,
-            gross_profit: acc.gross_profit + d.gross_profit,
-            net_profit: acc.net_profit + d.net_profit,
+            gross_profit: acc.gross_profit + (d.gross_profit ?? 0),
+            net_profit: acc.net_profit + (d.net_profit ?? 0),
         }),
         { invoices: 0, sales: 0, purchases: 0, gross_profit: 0, net_profit: 0 },
     );
@@ -276,6 +285,35 @@ export default function Dashboard({
                             {month.label}
                         </Badge>
                         {month.locked && <Badge variant="secondary">Month locked</Badge>}
+                        {showProfits ? (
+                            <>
+                                <Badge variant="default" className="gap-1.5">
+                                    <Lock className="size-3.5" />
+                                    Profits unlocked
+                                    {unlockExpiresAt
+                                        ? ` until ${new Date(unlockExpiresAt).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' })}`
+                                        : ''}
+                                </Badge>
+                                <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={() => router.post('/store/dashboard/profits/lock')}
+                                >
+                                    Lock now
+                                </Button>
+                                <Button asChild variant="ghost" size="sm">
+                                    <a href="/store/dashboard">Regular dashboard</a>
+                                </Button>
+                            </>
+                        ) : (
+                            <Button asChild variant="outline" size="sm" className="gap-1.5">
+                                <a href="/store/dashboard/profits">
+                                    <Lock className="size-3.5" />
+                                    Profit dashboard
+                                </a>
+                            </Button>
+                        )}
                     </div>
                 </div>
 
@@ -295,15 +333,26 @@ export default function Dashboard({
                             variant="success"
                             href="/app/sales"
                         />
-                        <StatCard
-                            title="Net Profit"
-                            icon={Wallet}
-                            value={inr.format(today.net_profit)}
-                            subValue={`Gross ${inrCompact.format(today.gross_profit)}`}
-                            subtitle="after expenses"
-                            growth={growth.profit ?? undefined}
-                            variant="info"
-                        />
+                        {showProfits ? (
+                            <StatCard
+                                title="Net Profit"
+                                icon={Wallet}
+                                value={inr.format(today.net_profit ?? 0)}
+                                subValue={`Gross ${inrCompact.format(today.gross_profit ?? 0)}`}
+                                subtitle="after expenses"
+                                growth={growth.profit ?? undefined}
+                                variant="info"
+                            />
+                        ) : (
+                            <StatCard
+                                title="Today's Purchases"
+                                icon={ShoppingCart}
+                                value={inr.format(today.purchases)}
+                                subValue={`${today.purchases_n} bills`}
+                                subtitle="stock inward today"
+                                href="/app/purchases"
+                            />
+                        )}
                         <StatCard
                             title="Invoices"
                             icon={ReceiptText}
@@ -406,14 +455,25 @@ export default function Dashboard({
                             subtitle="stock inward"
                             href="/app/purchases"
                         />
-                        <StatCard
-                            title="Month Net Profit"
-                            icon={TrendingUp}
-                            value={inr.format(month.net_profit)}
-                            subValue={`${inrCompact.format(month.expenses)} expenses`}
-                            subtitle={`tax ${inrCompact.format(month.tax_collected)}`}
-                            variant="info"
-                        />
+                        {showProfits ? (
+                            <StatCard
+                                title="Month Net Profit"
+                                icon={TrendingUp}
+                                value={inr.format(month.net_profit ?? 0)}
+                                subValue={`Gross ${inrCompact.format(month.gross_profit ?? 0)}`}
+                                subtitle={`tax ${inrCompact.format(month.tax_collected)}`}
+                                variant="info"
+                            />
+                        ) : (
+                            <StatCard
+                                title="Month Expenses"
+                                icon={Wallet}
+                                value={inr.format(month.expenses)}
+                                subValue={`${inrCompact.format(month.discounts)} discounts`}
+                                subtitle={`tax ${inrCompact.format(month.tax_collected)} collected`}
+                                variant="info"
+                            />
+                        )}
                         <StatCard
                             title="Receivables"
                             icon={Landmark}
@@ -587,6 +647,7 @@ export default function Dashboard({
 
                 {/* Charts — row 2 */}
                 <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
+                    {showProfits && (
                     <Card className="shadow-sm xl:col-span-2">
                         <CardHeader className="pb-2">
                             <CardTitle className="text-base">Profit Trend</CardTitle>
@@ -620,8 +681,9 @@ export default function Dashboard({
                             </ChartContainer>
                         </CardContent>
                     </Card>
+                    )}
 
-                    <Card className="shadow-sm">
+                    <Card className={`shadow-sm ${showProfits ? '' : 'xl:col-span-3'}`}>
                         <CardHeader className="pb-2">
                             <CardTitle className="text-base">Money Snapshot</CardTitle>
                             <CardDescription>{month.label}</CardDescription>
@@ -663,8 +725,12 @@ export default function Dashboard({
                                     <TableHead className="text-right">Invoices</TableHead>
                                     <TableHead className="text-right">Sales</TableHead>
                                     <TableHead className="text-right">Purchases</TableHead>
-                                    <TableHead className="text-right">Gross profit</TableHead>
-                                    <TableHead className="text-right">Net profit</TableHead>
+                                    {showProfits && (
+                                        <>
+                                            <TableHead className="text-right">Gross profit</TableHead>
+                                            <TableHead className="text-right">Net profit</TableHead>
+                                        </>
+                                    )}
                                 </TableRow>
                             </TableHeader>
                             <TableBody>
@@ -685,12 +751,16 @@ export default function Dashboard({
                                             <TableCell className="text-right tabular-nums">
                                                 {inr.format(d.purchases)}
                                             </TableCell>
-                                            <TableCell className="text-right tabular-nums text-blue-600 dark:text-blue-400">
-                                                {inr.format(d.gross_profit)}
-                                            </TableCell>
-                                            <TableCell className="text-right font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
-                                                {inr.format(d.net_profit)}
-                                            </TableCell>
+                                            {showProfits && (
+                                                <>
+                                                    <TableCell className="text-right tabular-nums text-blue-600 dark:text-blue-400">
+                                                        {inr.format(d.gross_profit ?? 0)}
+                                                    </TableCell>
+                                                    <TableCell className="text-right font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                                                        {inr.format(d.net_profit ?? 0)}
+                                                    </TableCell>
+                                                </>
+                                            )}
                                         </TableRow>
                                     );
                                 })}
@@ -703,8 +773,12 @@ export default function Dashboard({
                                     <TableCell className="text-right tabular-nums">
                                         {inr.format(last7Totals.purchases)}
                                     </TableCell>
-                                    <TableCell className="text-right tabular-nums">{inr.format(last7Totals.gross_profit)}</TableCell>
-                                    <TableCell className="text-right tabular-nums">{inr.format(last7Totals.net_profit)}</TableCell>
+                                    {showProfits && (
+                                        <>
+                                            <TableCell className="text-right tabular-nums">{inr.format(last7Totals.gross_profit)}</TableCell>
+                                            <TableCell className="text-right tabular-nums">{inr.format(last7Totals.net_profit)}</TableCell>
+                                        </>
+                                    )}
                                 </TableRow>
                             </TableFooter>
                         </Table>

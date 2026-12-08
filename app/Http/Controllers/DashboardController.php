@@ -7,6 +7,8 @@ use App\Models\Invoice;
 use App\Models\LoanSchedule;
 use App\Models\MonthlySummary;
 use App\Models\StockBatch;
+use App\Models\Store;
+use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
 use Inertia\Response;
@@ -16,10 +18,85 @@ use Inertia\Response;
  * permission (both required, for now). Reads only the pre-aggregated
  * daily/monthly summary tables — five small indexed queries, no live
  * aggregation.
+ *
+ * Two flavours of the same page:
+ *  - index()   — the regular dashboard. Profit figures are NOT in the
+ *                payload at all (not merely hidden in the UI), so staff
+ *                cannot read margins from the page data.
+ *  - profits() — the secure dashboard with margins, behind the
+ *                4-digit profit PIN (30-minute session grant, see
+ *                unlock()).
  */
 class DashboardController extends Controller
 {
+    /** Session key holding the unix time the profit view stays unlocked. */
+    private const PROFITS_SESSION_KEY = 'profits_unlocked_until';
+
+    /** Minutes the profit dashboard stays unlocked after the PIN check. */
+    private const PROFITS_UNLOCK_MINUTES = 30;
+
+    /**
+     * Profit-dashboard PIN. Hardcoded for now by the owner's decision
+     * (Dec 8, 2026) — move to config/env when he says so.
+     */
+    private const PROFITS_UNLOCK_PIN = '3205';
+
     public function index(Request $request): Response
+    {
+        $store = $this->storeFor($request);
+
+        return Inertia::render('dashboard', $this->buildPayload($store, false) + [
+            'show_profits' => false,
+        ]);
+    }
+
+    public function profits(Request $request): Response
+    {
+        $store = $this->storeFor($request);
+
+        $unlockedUntil = (int) $request->session()->get(self::PROFITS_SESSION_KEY, 0);
+        if ($unlockedUntil < now()->timestamp) {
+            // Locked: render ONLY the unlock screen — no numbers at all.
+            return Inertia::render('dashboard-unlock', [
+                'store' => ['name' => $store->name, 'code' => $store->code],
+            ]);
+        }
+
+        return Inertia::render('dashboard', $this->buildPayload($store, true) + [
+            'show_profits' => true,
+            'unlock_expires_at' => now()->setTimestamp($unlockedUntil)->toIso8601String(),
+        ]);
+    }
+
+    public function unlock(Request $request): RedirectResponse
+    {
+        $this->storeFor($request);
+
+        $request->validate([
+            'pin' => ['required', 'string', 'digits:4'],
+        ]);
+
+        if (! hash_equals(self::PROFITS_UNLOCK_PIN, (string) $request->input('pin'))) {
+            return back()->withErrors(['pin' => 'Incorrect PIN.']);
+        }
+
+        $request->session()->put(
+            self::PROFITS_SESSION_KEY,
+            now()->addMinutes(self::PROFITS_UNLOCK_MINUTES)->timestamp,
+        );
+
+        return redirect()->route('store.dashboard.profits');
+    }
+
+    public function lock(Request $request): RedirectResponse
+    {
+        $request->session()->forget(self::PROFITS_SESSION_KEY);
+
+        return redirect()->route('store.dashboard');
+    }
+
+    /** Role + permission gate shared by every dashboard flavour. */
+    private function storeFor(Request $request): Store
     {
         $user = $request->user();
         abort_unless($user->hasRole('store') && $user->can('dashboard.view'), 403);
@@ -27,6 +104,11 @@ class DashboardController extends Controller
         $store = $user->ownedStore;
         abort_if(! $store, 404);
 
+        return $store;
+    }
+
+    private function buildPayload(Store $store, bool $withProfit): array
+    {
         // Business dates live in the STORE's timezone (stores.timezone,
         // default Asia/Kolkata) — summaries are keyed by those dates. The
         // app runs in UTC, so today() here would still be YESTERDAY from
@@ -66,7 +148,7 @@ class DashboardController extends Controller
         $d = $now->copy()->subDays(29);
         for ($i = 0; $i < 30; $i++) {
             $ds = $d->toDateString();
-            $trend->push($this->rowPayload($trendByDate->get($ds), $ds));
+            $trend->push($this->rowPayload($trendByDate->get($ds), $ds, $withProfit));
             $d = $d->addDay();
         }
 
@@ -81,46 +163,54 @@ class DashboardController extends Controller
             ->where('year_month', $now->format('Y-m'))
             ->first(['closing_stock_value', 'total_receivables', 'total_payables', 'is_locked']);
 
-        return Inertia::render('dashboard', [
+        $month = [
+            'sales'         => (float) ($monthAgg->total_sales ?? 0),
+            'purchases'     => (float) ($monthAgg->total_purchases ?? 0),
+            'expenses'      => (float) ($monthAgg->total_expenses ?? 0),
+            'discounts'     => (float) ($monthAgg->total_discounts ?? 0),
+            'tax_collected' => (float) ($monthAgg->total_tax_collected ?? 0),
+            'refunds'       => (float) ($monthAgg->total_refunds ?? 0),
+            'emi_collected' => (float) ($monthAgg->total_emi_collected ?? 0),
+            'loan_given'    => (float) ($monthAgg->total_loan_given ?? 0),
+            'invoices'      => (int) ($monthAgg->invoice_count ?? 0),
+            'purchases_n'   => (int) ($monthAgg->purchase_count ?? 0),
+            'loans_n'       => (int) ($monthAgg->loans_count ?? 0),
+            'modes'         => [
+                ['name' => 'Cash', 'value' => (float) ($monthAgg->cash_collected ?? 0)],
+                ['name' => 'UPI', 'value' => (float) ($monthAgg->upi_collected ?? 0)],
+                ['name' => 'Card', 'value' => (float) ($monthAgg->card_collected ?? 0)],
+                ['name' => 'Bank', 'value' => (float) ($monthAgg->bank_collected ?? 0)],
+                ['name' => 'Buyback', 'value' => (float) ($monthAgg->buyback_adjusted ?? 0)],
+            ],
+            'closing_stock' => (float) ($monthRow->closing_stock_value ?? 0),
+            'receivables'   => (float) ($monthRow->total_receivables ?? 0),
+            'payables'      => (float) ($monthRow->total_payables ?? 0),
+            'locked'        => (bool) ($monthRow->is_locked ?? false),
+            'label'         => $now->format('F Y'),
+        ];
+        if ($withProfit) {
+            $month['gross_profit'] = (float) ($monthAgg->gross_profit ?? 0);
+            $month['net_profit']   = (float) ($monthAgg->net_profit ?? 0);
+        }
+
+        $growth = [
+            'sales'    => $this->growth($todayRow?->total_sales, $yesterdayRow?->total_sales),
+            'invoices' => $this->growth($todayRow?->invoice_count, $yesterdayRow?->invoice_count),
+        ];
+        if ($withProfit) {
+            $growth['profit'] = $this->growth($todayRow?->net_profit, $yesterdayRow?->net_profit);
+        }
+
+        return [
             'store'         => ['name' => $store->name, 'code' => $store->code],
             'business_date' => $today,
-            'today'         => $this->rowPayload($todayRow, $today),
-            'yesterday'     => $this->rowPayload($yesterdayRow, $yesterday),
-            'growth'    => [
-                'sales'    => $this->growth($todayRow?->total_sales, $yesterdayRow?->total_sales),
-                'invoices' => $this->growth($todayRow?->invoice_count, $yesterdayRow?->invoice_count),
-                'profit'   => $this->growth($todayRow?->net_profit, $yesterdayRow?->net_profit),
-            ],
-            'month' => [
-                'sales'         => (float) ($monthAgg->total_sales ?? 0),
-                'purchases'     => (float) ($monthAgg->total_purchases ?? 0),
-                'gross_profit'  => (float) ($monthAgg->gross_profit ?? 0),
-                'net_profit'    => (float) ($monthAgg->net_profit ?? 0),
-                'expenses'      => (float) ($monthAgg->total_expenses ?? 0),
-                'discounts'     => (float) ($monthAgg->total_discounts ?? 0),
-                'tax_collected' => (float) ($monthAgg->total_tax_collected ?? 0),
-                'refunds'       => (float) ($monthAgg->total_refunds ?? 0),
-                'emi_collected' => (float) ($monthAgg->total_emi_collected ?? 0),
-                'loan_given'    => (float) ($monthAgg->total_loan_given ?? 0),
-                'invoices'      => (int) ($monthAgg->invoice_count ?? 0),
-                'purchases_n'   => (int) ($monthAgg->purchase_count ?? 0),
-                'loans_n'       => (int) ($monthAgg->loans_count ?? 0),
-                'modes'         => [
-                    ['name' => 'Cash', 'value' => (float) ($monthAgg->cash_collected ?? 0)],
-                    ['name' => 'UPI', 'value' => (float) ($monthAgg->upi_collected ?? 0)],
-                    ['name' => 'Card', 'value' => (float) ($monthAgg->card_collected ?? 0)],
-                    ['name' => 'Bank', 'value' => (float) ($monthAgg->bank_collected ?? 0)],
-                    ['name' => 'Buyback', 'value' => (float) ($monthAgg->buyback_adjusted ?? 0)],
-                ],
-                'closing_stock' => (float) ($monthRow->closing_stock_value ?? 0),
-                'receivables'   => (float) ($monthRow->total_receivables ?? 0),
-                'payables'      => (float) ($monthRow->total_payables ?? 0),
-                'locked'        => (bool) ($monthRow->is_locked ?? false),
-                'label'         => $now->format('F Y'),
-            ],
-            'trend'  => $trend,
-            'alerts' => $this->alerts($store->id, $today),
-        ]);
+            'today'         => $this->rowPayload($todayRow, $today, $withProfit),
+            'yesterday'     => $this->rowPayload($yesterdayRow, $yesterday, $withProfit),
+            'growth'        => $growth,
+            'month'         => $month,
+            'trend'         => $trend,
+            'alerts'        => $this->alerts($store->id, $today),
+        ];
     }
 
     private function dailyRow(int $storeId, string $date): ?DailySummary
@@ -132,14 +222,12 @@ class DashboardController extends Controller
     }
 
     /** Null-safe numeric payload so the frontend never guards. */
-    private function rowPayload(?DailySummary $r, ?string $date = null): array
+    private function rowPayload(?DailySummary $r, ?string $date = null, bool $withProfit = true): array
     {
-        return [
+        $row = [
             'date'          => $r?->date?->toDateString() ?? $date,
             'sales'         => (float) ($r->total_sales ?? 0),
             'purchases'     => (float) ($r->total_purchases ?? 0),
-            'gross_profit'  => (float) ($r->gross_profit ?? 0),
-            'net_profit'    => (float) ($r->net_profit ?? 0),
             'expenses'      => (float) ($r->total_expenses ?? 0),
             'discounts'     => (float) ($r->total_discounts ?? 0),
             'tax_collected' => (float) ($r->total_tax_collected ?? 0),
@@ -156,6 +244,15 @@ class DashboardController extends Controller
                 ['name' => 'Bank', 'value' => (float) ($r->bank_collected ?? 0)],
             ],
         ];
+
+        // Profit keys are added ONLY for the secure dashboard — the
+        // regular payload must not carry margins anywhere.
+        if ($withProfit) {
+            $row['gross_profit'] = (float) ($r->gross_profit ?? 0);
+            $row['net_profit']   = (float) ($r->net_profit ?? 0);
+        }
+
+        return $row;
     }
 
     private function growth(mixed $today, mixed $yesterday): ?float

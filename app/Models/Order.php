@@ -21,6 +21,8 @@ use Illuminate\Database\Eloquent\Relations\HasOne;
     'customer_id',
     'status',
     'payment_status',
+    'payment_method',
+    'delivery_method',
     'subtotal',
     'discount_total',
     'tax_total',
